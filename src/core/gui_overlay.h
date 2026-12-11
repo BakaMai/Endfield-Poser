@@ -1329,7 +1329,7 @@ static bool CreatePanelWindow() {
   wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
   wc.lpfnWndProc = PanelWndProc;
   wc.hInstance = dllModule ? dllModule : GetModuleHandleW(nullptr);
-  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
   wc.lpszClassName = L"EndfieldPoserPanel";
   if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
     Log("[GUI] ERROR: RegisterClassExW(Panel) failed (%lu)", GetLastError());
