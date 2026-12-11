@@ -41,8 +41,13 @@ static bool g_overlayPanelsDraw=true;
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-// 由 poser.cpp / editor/gui.h 实现：每帧绘制主面板
-void DrawPoserGui();
+// 由 poser.cpp 实现：
+//   DrawPoserOverlay() - 游戏主屏 3D 骨架/旋转环穿透层
+//   DrawPoserPanels()  - 独立可拖动 Win32 面板窗口（支持拖到副屏、免按 Alt 点击）
+//   NeedsPoserOverlay() - 当前是否需要显示主屏 3D 骨架覆盖层
+void DrawPoserOverlay();
+void DrawPoserPanels();
+bool NeedsPoserOverlay();
 void GameFrameTick(); // poser.cpp 定义：每帧游戏逻辑（冻结维持/IK写回），隐藏时也跑
 
 // 外部控制回调（poser.cpp 注册）：code 0=切模式 1=冻结/解冻 2=T-pose
@@ -59,7 +64,41 @@ static void SetGuiShutdownFn(void (*fn)()) { g_guiShutdownFn = fn; }
 
 static HWND g_gameHwnd = nullptr;
 static HWND g_guiHwnd = nullptr;
+static HWND g_panelHwnd = nullptr;
+static HMODULE g_panelWndModule = nullptr;
+static bool g_panelTopmost = true;
+static bool g_panelResetPosRequested = false;
+static ImGuiContext *g_overlayCtx = nullptr;
+static ImGuiContext *g_panelCtx = nullptr;
 static HANDLE g_guiThreadHandle=nullptr,g_hotkeyThreadHandle=nullptr;
+
+static HWND PoserDialogOwner() {
+  return (g_panelHwnd && IsWindow(g_panelHwnd) && IsWindowVisible(g_panelHwnd)) ? g_panelHwnd : g_gameHwnd;
+}
+static bool IsPointOverPanelWindow(POINT screenPt) {
+  if (!g_panelHwnd || !IsWindowVisible(g_panelHwnd)) return false;
+  RECT r = {};
+  return GetWindowRect(g_panelHwnd, &r) && PtInRect(&r, screenPt);
+}
+static float PanelDpiScale(HWND hwnd) {
+  using GetDpiFn = UINT(WINAPI *)(HWND);
+  static GetDpiFn fn = reinterpret_cast<GetDpiFn>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+  if (fn && hwnd) {
+    UINT dpi = fn(hwnd);
+    if (dpi >= 72 && dpi <= 480) return float(dpi) / 96.0f;
+  }
+  return 1.0f;
+}
+static void SavePanelWindowState();
+static void SetPanelTopmost(bool topmost) {
+  g_panelTopmost = topmost;
+  if (g_panelHwnd && IsWindow(g_panelHwnd)) {
+    SetWindowPos(g_panelHwnd, topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  }
+  SavePanelWindowState();
+}
 
 static bool GameClientRectOnScreen(RECT &rect) {
   POINT origin{};
@@ -205,13 +244,14 @@ static DWORD WINAPI HotkeyPollThread(LPVOID) {
       continue;
     }
     lastCapture = 0;
-    // 只有游戏窗口（或我们自己的覆盖窗）在前台时才响应热键：
+    // 只有游戏窗口（或我们自己的覆盖窗/独立面板窗）在前台时才响应热键：
     // 否则在浏览器/聊天里打字也会触发（尤其是被绑成字母的情况）
     HWND fg = GetForegroundWindow();
-    bool ourFocus = (fg != nullptr) && (fg == g_gameHwnd || fg == g_guiHwnd);
+    bool panelFg = (fg != nullptr) && (fg == g_guiHwnd || (g_panelHwnd && fg == g_panelHwnd));
+    bool ourFocus = (fg != nullptr) && (fg == g_gameHwnd || panelFg);
     bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     auto allowed=[&](int key,bool combo) {
-      return poser::HotkeyAllowed(ourFocus,fg==g_guiHwnd,g_guiVisible,g_inputWantsText.load(),key,combo);
+      return poser::HotkeyAllowed(ourFocus,panelFg,g_guiVisible,g_inputWantsText.load(),key,combo);
     };
     for(int i=0;i<4;++i) {
       bool pressed=(GetAsyncKeyState(g_mmdHotkeyVK[i])&0x8000)!=0 && (!g_mmdHotkeyCtrl[i] || ctrl);
@@ -883,7 +923,7 @@ static LRESULT CALLBACK GuiWndProc(HWND hWnd, UINT msg, WPARAM wParam,
   if (msg == WM_NCHITTEST) {
     bool take = g_guiVisible &&
                 (g_inputDragging || g_inputMouseHeld ||
-                 ((g_cursorFreeNow || g_inputWantsText.load()) && (g_inputTakeMouse || g_inputHoverGizmo)));
+                 (g_cursorFreeNow && (g_inputTakeMouse || g_inputHoverGizmo)));
     int route = take ? 1 : 0;
     if (route != g_inputRouteLogged) {
       g_inputRouteLogged = route;
@@ -895,17 +935,13 @@ static LRESULT CALLBACK GuiWndProc(HWND hWnd, UINT msg, WPARAM wParam,
     g_inputMouseHeld = true;
   else if (msg == WM_LBUTTONUP)
     g_inputMouseHeld = false;
-  // Alt frees the game cursor. Windows labels typed characters WM_SYSCHAR
-  // while it is held; a focused editor still needs those digits/punctuation.
-  if (msg == WM_SYSCHAR && g_inputWantsText.load()) {
-    ImGui_ImplWin32_WndProcHandler(hWnd, WM_CHAR, wParam, lParam);
-    return 0;
+  if (g_overlayCtx) {
+    ImGui::SetCurrentContext(g_overlayCtx);
+    bool imguiHandled =
+        ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
+    if (imguiHandled)
+      return true;
   }
-  if (msg == WM_SYSCOMMAND && (wParam & 0xfff0) == SC_KEYMENU && g_inputWantsText.load()) return 0;
-  bool imguiHandled =
-      ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam);
-  if (imguiHandled)
-    return true;
   switch (msg) {
   case WM_SIZE:
     if (wParam == SIZE_MINIMIZED)
@@ -938,6 +974,409 @@ static LRESULT CALLBACK GuiWndProc(HWND hWnd, UINT msg, WPARAM wParam,
     return 0;
   }
   return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
+// ---- 独立可拖动控制面板窗口（支持副屏、免按 Alt 点击、零 DXGI SwapChain 以兼容 EFMI）----
+static ID3D11Texture2D *g_panelTex = nullptr;
+static ID3D11Texture2D *g_panelStaging = nullptr;
+static ID3D11RenderTargetView *g_panelRtv = nullptr;
+static HDC g_panelDC = nullptr;
+static HBITMAP g_panelBmp = nullptr;
+static HGDIOBJ g_panelOldBmp = nullptr;
+static void *g_panelBits = nullptr;
+static int g_panelW = 0, g_panelH = 0;
+static bool g_panelForcePresent = true;
+static unsigned long long g_panelLastHash = 0;
+static bool g_panelShown = false;
+static bool g_panelInSizeMove = false;
+static bool g_panelInitialMaximized = false;
+
+static void ReleasePanelResources() {
+  if (g_panelRtv) { g_panelRtv->Release(); g_panelRtv = nullptr; }
+  if (g_panelStaging) { g_panelStaging->Release(); g_panelStaging = nullptr; }
+  if (g_panelTex) { g_panelTex->Release(); g_panelTex = nullptr; }
+  if (g_panelDC) {
+    if (g_panelOldBmp) SelectObject(g_panelDC, g_panelOldBmp);
+    DeleteDC(g_panelDC);
+    g_panelDC = nullptr;
+    g_panelOldBmp = nullptr;
+  }
+  if (g_panelBmp) { DeleteObject(g_panelBmp); g_panelBmp = nullptr; }
+  g_panelBits = nullptr;
+  g_panelW = g_panelH = 0;
+  g_panelForcePresent = true;
+}
+
+static bool CreatePanelResources(int w, int h) {
+  ReleasePanelResources();
+  if (!g_pd3dDevice) return false;
+  if (w < 1) w = 1;
+  if (h < 1) h = 1;
+  D3D11_TEXTURE2D_DESC td = {};
+  td.Width = (UINT)w;
+  td.Height = (UINT)h;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_RENDER_TARGET;
+  if (FAILED(g_pd3dDevice->CreateTexture2D(&td, nullptr, &g_panelTex)) ||
+      FAILED(g_pd3dDevice->CreateRenderTargetView(g_panelTex, nullptr, &g_panelRtv))) {
+    ReleasePanelResources();
+    return false;
+  }
+  td.Usage = D3D11_USAGE_STAGING;
+  td.BindFlags = 0;
+  td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  if (FAILED(g_pd3dDevice->CreateTexture2D(&td, nullptr, &g_panelStaging))) {
+    ReleasePanelResources();
+    return false;
+  }
+  BITMAPINFO bi = {};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = -h;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  HDC screen = GetDC(nullptr);
+  g_panelDC = CreateCompatibleDC(screen);
+  g_panelBmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &g_panelBits, nullptr, 0);
+  ReleaseDC(nullptr, screen);
+  if (!g_panelDC || !g_panelBmp || !g_panelBits) {
+    ReleasePanelResources();
+    return false;
+  }
+  g_panelOldBmp = SelectObject(g_panelDC, g_panelBmp);
+  // Pre-fill opaque dark slate so initial WM_PAINT never flashes white.
+  const uint32_t bgPixel = 0xFF1D1816u; // BGRA(22, 24, 29, 255)
+  uint32_t *px = static_cast<uint32_t *>(g_panelBits);
+  const size_t total = (size_t)w * (size_t)h;
+  for (size_t i = 0; i < total; ++i) px[i] = bgPixel;
+  g_panelW = w;
+  g_panelH = h;
+  g_panelForcePresent = true;
+  return true;
+}
+
+static bool PanelSyncSize() {
+  if (!g_panelHwnd || !IsWindow(g_panelHwnd)) return false;
+  RECT rc = {};
+  if (!GetClientRect(g_panelHwnd, &rc)) return false;
+  int w = rc.right - rc.left, h = rc.bottom - rc.top;
+  if (w <= 0 || h <= 0) return false;
+  if (w != g_panelW || h != g_panelH || !g_panelRtv || !g_panelBits) {
+    if (!CreatePanelResources(w, h)) {
+      Log("[GUI] panel: resize to %dx%d failed", w, h);
+      return false;
+    }
+  }
+  return true;
+}
+
+static void BlitPanelToWindow(HDC dstDc = nullptr) {
+  if (!g_panelHwnd || !g_panelDC || g_panelW <= 0 || g_panelH <= 0) return;
+  if (dstDc) {
+    BitBlt(dstDc, 0, 0, g_panelW, g_panelH, g_panelDC, 0, 0, SRCCOPY);
+    return;
+  }
+  HDC dc = GetDC(g_panelHwnd);
+  if (dc) {
+    BitBlt(dc, 0, 0, g_panelW, g_panelH, g_panelDC, 0, 0, SRCCOPY);
+    ReleaseDC(g_panelHwnd, dc);
+  }
+}
+
+static void SavePanelWindowState() {
+  if (!g_panelHwnd || !IsWindow(g_panelHwnd)) return;
+  WINDOWPLACEMENT wp = {};
+  wp.length = sizeof(wp);
+  if (!GetWindowPlacement(g_panelHwnd, &wp)) return;
+  const RECT &r = wp.rcNormalPosition;
+  const int w = r.right - r.left, h = r.bottom - r.top;
+  if (w < 300 || h < 240) return;
+  const bool maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
+  FILE *f = OpenPoserFile(L"poser_panel_window.ini", L"wb");
+  if (!f) return;
+  fprintf(f, "x=%ld\ny=%ld\nw=%d\nh=%d\ntopmost=%d\nmaximized=%d\n",
+          r.left, r.top, w, h, g_panelTopmost ? 1 : 0, maximized ? 1 : 0);
+  fclose(f);
+}
+
+static bool LoadPanelWindowState(RECT &outRect, bool &outTopmost, bool &outMaximized) {
+  FILE *f = OpenPoserFile(L"poser_panel_window.ini", L"r");
+  if (!f) return false;
+  long x = 0, y = 0;
+  int w = 0, h = 0, top = 1, maxv = 0;
+  bool hasX = false, hasY = false, hasW = false, hasH = false;
+  char line[128];
+  while (fgets(line, sizeof(line), f)) {
+    if (sscanf(line, "x=%ld", &x) == 1) hasX = true;
+    else if (sscanf(line, "y=%ld", &y) == 1) hasY = true;
+    else if (sscanf(line, "w=%d", &w) == 1) hasW = true;
+    else if (sscanf(line, "h=%d", &h) == 1) hasH = true;
+    else if (sscanf(line, "topmost=%d", &top) == 1) {}
+    else if (sscanf(line, "maximized=%d", &maxv) == 1) {}
+  }
+  fclose(f);
+  if (!hasX || !hasY || !hasW || !hasH || w < 480 || h < 360 || w > 16384 || h > 16384)
+    return false;
+  RECT rc = {x, y, x + w, y + h};
+  // Ensure at least part of the title bar is on a currently connected monitor.
+  RECT titleStrip = {x + 40, y + 8, x + (std::min)(w - 40, 260), y + 40};
+  if (!MonitorFromRect(&titleStrip, MONITOR_DEFAULTTONULL))
+    return false;
+  outRect = rc;
+  outTopmost = (top != 0);
+  outMaximized = (maxv != 0);
+  return true;
+}
+
+struct SecondaryMonitorSearch {
+  HMONITOR gameMon;
+  bool found;
+  RECT work;
+};
+static BOOL CALLBACK FindSecondaryMonitorProc(HMONITOR hMon, HDC, LPRECT, LPARAM lParam) {
+  auto *s = reinterpret_cast<SecondaryMonitorSearch *>(lParam);
+  if (hMon == s->gameMon) return TRUE;
+  MONITORINFO mi = {};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(hMon, &mi)) {
+    s->found = true;
+    s->work = mi.rcWork;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static void ComputeDefaultPanelRect(RECT &outRect) {
+  HMONITOR gameMon = g_gameHwnd ? MonitorFromWindow(g_gameHwnd, MONITOR_DEFAULTTOPRIMARY) : nullptr;
+  SecondaryMonitorSearch search = {gameMon, false, {}};
+  EnumDisplayMonitors(nullptr, nullptr, FindSecondaryMonitorProc, reinterpret_cast<LPARAM>(&search));
+  RECT work = {0, 0, 1920, 1040};
+  if (search.found) {
+    work = search.work;
+  } else if (gameMon) {
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(gameMon, &mi)) work = mi.rcWork;
+  } else {
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  }
+  const int workW = (std::max)(640L, work.right - work.left);
+  const int workH = (std::max)(480L, work.bottom - work.top);
+  const int w = (std::min)(1280, (std::max)(640, workW - 60));
+  const int h = (std::min)(880, (std::max)(480, workH - 60));
+  const int x = work.left + (workW - w) / 2;
+  const int y = work.top + (workH - h) / 2;
+  outRect = {x, y, x + w, y + h};
+}
+
+static void ResetPanelWindowPosition() {
+  if (!g_panelHwnd || !IsWindow(g_panelHwnd)) return;
+  RECT rc = {};
+  ComputeDefaultPanelRect(rc);
+  if (IsZoomed(g_panelHwnd) || IsIconic(g_panelHwnd)) ShowWindow(g_panelHwnd, SW_RESTORE);
+  SetWindowPos(g_panelHwnd, g_panelTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+               rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+               SWP_NOACTIVATE);
+  g_panelForcePresent = true;
+  SavePanelWindowState();
+}
+
+static void DrawPoserOverlayGuarded() {
+  __try { DrawPoserOverlay(); } __except (1) {
+    Log("[GUI] DrawPoserOverlay exception code=0x%X", GetExceptionCode());
+  }
+}
+static void DrawPoserPanelsGuarded() {
+  __try { DrawPoserPanels(); } __except (1) {
+    Log("[GUI] DrawPoserPanels exception code=0x%X", GetExceptionCode());
+  }
+}
+
+static void RenderPanelFrame(bool forcePresent = false) {
+  if (!g_panelHwnd || !g_panelCtx || !g_pd3dDevice || !g_pd3dDeviceContext) return;
+  if (!IsWindow(g_panelHwnd) || !IsWindowVisible(g_panelHwnd) || IsIconic(g_panelHwnd)) return;
+  if (!PanelSyncSize()) return;
+  ImGui::SetCurrentContext(g_panelCtx);
+  ImGui_ImplDX11_NewFrame();
+  ImGui_ImplWin32_NewFrame();
+  if (poser_ui::BeginFrame(PanelDpiScale(g_panelHwnd))) {
+    g_panelForcePresent = true;
+    Log("[GUI] panel window scale=%.3f auto=%d multiplier=%.3f client=%dx%d",
+        poser_ui::display.applied, int(poser_ui::display.automatic), poser_ui::display.multiplier,
+        g_panelW, g_panelH);
+  }
+  ImGui::NewFrame();
+  DrawPoserPanelsGuarded();
+  g_inputWantsText.store(poser_ui::TextInputActive());
+  ImGui::Render();
+  unsigned long long hash = ImGuiContentHash();
+  if (!forcePresent && !g_panelForcePresent && hash == g_panelLastHash) return;
+  if (!g_panelRtv || !g_panelStaging || !g_panelBits) return;
+  const float bg[4] = {0.085f, 0.095f, 0.115f, 1.0f};
+  g_pd3dDeviceContext->OMSetRenderTargets(1, &g_panelRtv, nullptr);
+  g_pd3dDeviceContext->ClearRenderTargetView(g_panelRtv, bg);
+  ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+  ID3D11RenderTargetView *nullRtv = nullptr;
+  g_pd3dDeviceContext->OMSetRenderTargets(1, &nullRtv, nullptr);
+  g_pd3dDeviceContext->CopyResource(g_panelStaging, g_panelTex);
+  D3D11_MAPPED_SUBRESOURCE map = {};
+  if (SUCCEEDED(g_pd3dDeviceContext->Map(g_panelStaging, 0, D3D11_MAP_READ, 0, &map))) {
+    const size_t srcPitch = (size_t)map.RowPitch;
+    const size_t dstPitch = (size_t)g_panelW * 4;
+    for (int y = 0; y < g_panelH; ++y)
+      memcpy((char *)g_panelBits + dstPitch * y, (const char *)map.pData + srcPitch * y, dstPitch);
+    g_pd3dDeviceContext->Unmap(g_panelStaging, 0);
+    g_panelLastHash = hash;
+    g_panelForcePresent = false;
+    BlitPanelToWindow();
+  }
+}
+
+static LRESULT CALLBACK PanelWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (msg == WM_GETMINMAXINFO) {
+    auto *info = reinterpret_cast<MINMAXINFO *>(lParam);
+    info->ptMinTrackSize.x = 480;
+    info->ptMinTrackSize.y = 360;
+    return 0;
+  }
+  if (msg == WM_ERASEBKGND)
+    return 1;
+  if (msg == WM_PAINT) {
+    PAINTSTRUCT ps = {};
+    HDC dc = BeginPaint(hWnd, &ps);
+    BlitPanelToWindow(dc);
+    EndPaint(hWnd, &ps);
+    return 0;
+  }
+  if (msg == WM_ENTERSIZEMOVE) {
+    g_panelInSizeMove = true;
+    SetTimer(hWnd, 1, 16, nullptr);
+    return 0;
+  }
+  if (msg == WM_EXITSIZEMOVE) {
+    g_panelInSizeMove = false;
+    KillTimer(hWnd, 1);
+    SavePanelWindowState();
+    g_panelForcePresent = true;
+    return 0;
+  }
+  if (msg == WM_TIMER && wParam == 1) {
+    RenderPanelFrame(true);
+    return 0;
+  }
+  if (msg == WM_DPICHANGED) {
+    const RECT *suggested = reinterpret_cast<const RECT *>(lParam);
+    if (suggested) {
+      SetWindowPos(hWnd, nullptr, suggested->left, suggested->top,
+                   suggested->right - suggested->left, suggested->bottom - suggested->top,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g_panelForcePresent = true;
+    return 0;
+  }
+  if (g_panelCtx) {
+    ImGui::SetCurrentContext(g_panelCtx);
+    if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+      return 1;
+  }
+  switch (msg) {
+  case WM_SIZE:
+    if (wParam != SIZE_MINIMIZED) {
+      g_panelForcePresent = true;
+      if (!g_panelInSizeMove && (wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED))
+        SavePanelWindowState();
+    }
+    return 0;
+  case WM_CLOSE:
+    SavePanelWindowState();
+    ShowWindow(hWnd, SW_HIDE);
+    g_panelShown = false;
+    g_guiVisible = false;
+    g_inputWantsText.store(false);
+    if (GetForegroundWindow() == hWnd && IsWindow(g_gameHwnd))
+      SetForegroundWindow(g_gameHwnd);
+    return 0;
+  case WM_DESTROY:
+    KillTimer(hWnd, 1);
+    return 0;
+  case WM_APP + 1:
+    g_guiVisible = !g_guiVisible;
+    Log("[CTRL] external toggle -> %d", (int)g_guiVisible);
+    return 0;
+  case WM_APP + 90:
+    if (g_extControl) g_extControl((int)wParam);
+    return 0;
+  }
+  return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static bool CreatePanelWindow() {
+  HMODULE dllModule = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     reinterpret_cast<LPCWSTR>(&PanelWndProc), &dllModule);
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+  wc.lpfnWndProc = PanelWndProc;
+  wc.hInstance = dllModule ? dllModule : GetModuleHandleW(nullptr);
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.lpszClassName = L"EndfieldPoserPanel";
+  if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    Log("[GUI] ERROR: RegisterClassExW(Panel) failed (%lu)", GetLastError());
+    return false;
+  }
+  g_panelWndModule = wc.hInstance;
+  RECT rc = {};
+  bool topmost = true, maximized = false;
+  if (!LoadPanelWindowState(rc, topmost, maximized)) {
+    ComputeDefaultPanelRect(rc);
+    // Default non-topmost when auto-placed on a secondary monitor; topmost on single monitor.
+    HMONITOR gameMon = g_gameHwnd ? MonitorFromWindow(g_gameHwnd, MONITOR_DEFAULTTOPRIMARY) : nullptr;
+    HMONITOR panelMon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    topmost = (gameMon == nullptr || panelMon == gameMon);
+    maximized = false;
+  }
+  g_panelTopmost = topmost;
+  g_panelInitialMaximized = maximized;
+  const DWORD style = WS_OVERLAPPEDWINDOW;
+  const DWORD exStyle = (topmost ? WS_EX_TOPMOST : 0u) | WS_EX_APPWINDOW;
+  g_panelHwnd = CreateWindowExW(
+      exStyle, wc.lpszClassName, L"Endfield Poser 控制面板", style,
+      rc.left, rc.top, (std::max)(480L, rc.right - rc.left), (std::max)(360L, rc.bottom - rc.top),
+      nullptr, nullptr, wc.hInstance, nullptr);
+  if (!g_panelHwnd) {
+    Log("[GUI] ERROR: CreateWindowExW(Panel) failed (%lu)", GetLastError());
+    return false;
+  }
+  BOOL dark = TRUE;
+  DwmSetWindowAttribute(g_panelHwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+  Log("[GUI] Detached control panel window created at (%ld,%ld) %ldx%ld topmost=%d",
+      rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, (int)topmost);
+  return true;
+}
+
+static void DestroyPanelWindow() {
+  SavePanelWindowState();
+  if (g_panelHwnd) {
+    DestroyWindow(g_panelHwnd);
+    g_panelHwnd = nullptr;
+  }
+  if (g_panelWndModule) {
+    UnregisterClassW(L"EndfieldPoserPanel", g_panelWndModule);
+    g_panelWndModule = nullptr;
+  }
+  g_panelShown = false;
+  g_panelInSizeMove = false;
 }
 
 static const ImWchar *PoserGlyphRanges(ImFontAtlas *atlas) {
@@ -1090,6 +1529,21 @@ static void DestroyOverlayWindow() {
   ResetOverlayInputState();
 }
 
+static void RunGuiShutdownHookGuarded() {
+  if (!g_guiShutdownFn) return;
+  __try { g_guiShutdownFn(); } __except (1) { Log("[GUI] shutdown hook exception"); }
+}
+
+static void ShutdownImGuiContext(ImGuiContext *&ctx) {
+  if (!ctx) return;
+  ImGui::SetCurrentContext(ctx);
+  ImGuiIO &cio = ImGui::GetIO();
+  if (cio.BackendRendererUserData) ImGui_ImplDX11_Shutdown();
+  if (cio.BackendPlatformUserData) ImGui_ImplWin32_Shutdown();
+  ImGui::DestroyContext(ctx);
+  ctx = nullptr;
+}
+
 static DWORD GuiThreadBody(LPVOID) {
   g_guiTraceMask = 0;
   ResetOverlayInputState();
@@ -1203,9 +1657,7 @@ static DWORD GuiThreadBody(LPVOID) {
   if (!g_guiRunning || RuntimeClosing()) {
     CleanupDeviceD3D();
     DestroyOverlayWindow();
-    if (!RuntimeClosing() && g_guiShutdownFn) {
-      __try { g_guiShutdownFn(); } __except (1) { Log("[GUI] shutdown hook exception"); }
-    }
+    if (!RuntimeClosing()) RunGuiShutdownHookGuarded();
     MarkGuiThreadStopped();
     return 0;
   }
@@ -1217,39 +1669,69 @@ static DWORD GuiThreadBody(LPVOID) {
     return 0;
   }
 
+  // Context 1: 主屏 3D 骨架/旋转环透明穿透覆盖层（仅负责 3D 骨骼与 Gizmo，无菜单面板）
   IMGUI_CHECKVERSION();
-  ImGui::CreateContext();
-  ImGuiIO &io = ImGui::GetIO();
-  io.IniFilename = OverlayLayoutFilename();
-  io.ConfigWindowsMoveFromTitleBarOnly = true;
-  io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard; // 关键盘导航，避免输入框被自动聚焦
-  io.MouseDrawCursor = false;
-  ImGui::StyleColorsDark();
-  ImGuiStyle &style = ImGui::GetStyle();
-  style.WindowRounding = 6.0f;
-  style.FrameRounding = 2.0f;
-  style.FramePadding = ImVec2(8, 4);
-  style.ItemSpacing = ImVec2(8, 6);
-  style.WindowPadding = ImVec2(10, 6);
-  style.ScrollbarSize = 12.0f;
-  style.GrabMinSize = 10.0f;
+  g_overlayCtx = ImGui::CreateContext();
+  ImGui::SetCurrentContext(g_overlayCtx);
+  {
+    ImGuiIO &oio = ImGui::GetIO();
+    oio.IniFilename = nullptr;
+    oio.LogFilename = nullptr;
+    oio.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+    oio.MouseDrawCursor = false;
+    oio.Fonts->AddFontDefault();
+    ImGui::StyleColorsDark();
+    ImGui_ImplWin32_Init(g_guiHwnd);
+    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+  }
 
-  LoadOverlayFont(io);
-
-  ImGui_ImplWin32_Init(g_guiHwnd);
-  ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
-  poser_ui::Initialize();
+  // Context 2: 独立可拖动 Win32 控制面板窗口（支持副屏、免按 Alt 直接点击）
+  if (!CreatePanelWindow()) {
+    Log("[GUI] ERROR: detached control panel window creation failed");
+    ShutdownImGuiContext(g_overlayCtx);
+    ReleasePanelResources();
+    CleanupDeviceD3D();
+    DestroyPanelWindow();
+    DestroyOverlayWindow();
+    MarkGuiThreadStopped();
+    return 0;
+  }
+  g_panelCtx = ImGui::CreateContext();
+  ImGui::SetCurrentContext(g_panelCtx);
+  {
+    ImGuiIO &pio = ImGui::GetIO();
+    pio.IniFilename = OverlayLayoutFilename();
+    pio.ConfigWindowsMoveFromTitleBarOnly = true;
+    pio.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+    pio.MouseDrawCursor = false;
+    ImGui::StyleColorsDark();
+    ImGuiStyle &style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.FrameRounding = 2.0f;
+    style.FramePadding = ImVec2(8, 4);
+    style.ItemSpacing = ImVec2(8, 6);
+    style.WindowPadding = ImVec2(10, 6);
+    style.ScrollbarSize = 12.0f;
+    style.GrabMinSize = 10.0f;
+    LoadOverlayFont(pio);
+    ImGui_ImplWin32_Init(g_panelHwnd);
+    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    poser_ui::Initialize();
+  }
 
   g_guiVisible = !poser_agreement::Allowed();
   ShowWindow(g_guiHwnd, SW_HIDE);
-  Log("[GUI] ImGui initialized, panel ready");
+  ShowWindow(g_panelHwnd, SW_HIDE);
+  g_panelShown = false;
+  Log("[GUI] ImGui initialized (detached panel + 3D rig overlay ready)");
   StartGameFrameDriver();
 
   MSG msg;
   ZeroMemory(&msg, sizeof(msg));
-  bool s_panelShown = false;
-  int showLogged = -1;
-  ULONGLONG nextDrawTick=0;
+  bool s_overlayShown = false;
+  int overlayLogged = -1;
+  int panelLogged = -1;
+  ULONGLONG nextDrawTick = 0;
   while (g_guiRunning && !RuntimeClosing()) {
     if (g_extPollFn)
       g_extPollFn(); // 控制文件轮询（面板隐藏时也执行）
@@ -1265,42 +1747,70 @@ static DWORD GuiThreadBody(LPVOID) {
       break;
     }
 
-    ULONGLONG tickNow=GetTickCount64();
+    ULONGLONG tickNow = GetTickCount64();
 
-    // 快捷键：切换面板显示（由 HotkeyPollThread 边沿检测，见上方注释）
+    if (g_panelResetPosRequested) {
+      g_panelResetPosRequested = false;
+      ResetPanelWindowPosition();
+    }
+
+    // 快捷键：切换面板显示（由 HotkeyPollThread 边沿检测）
     if (TakeHotkeyToggle()) {
       g_guiVisible = !g_guiVisible;
       Log("[GUI] toggle -> visible=%d", (int)g_guiVisible);
     }
 
-    // 只有「面板打开 且 按住 Alt」时才把覆盖层显示出来（此时它接管鼠标/键盘）。
-    // 其余时间窗口直接隐藏：既不渲染也不参与命中测试，游戏拿到全部输入。
-    // 原因：HTTRANSPARENT 只能把命中转给"同一线程"的下层窗口，覆盖层在本进程
-    // 自建线程上、游戏窗口在主线程，跨线程放行等于把点击吞掉（实测游戏点不动）。
-    bool altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-    // click_through 模式：面板打开就常驻显示，靠分层穿透把鼠标让给游戏；
-    // 默认模式：只有按住 Alt（或拖拽中）才显示覆盖层，其余时间整窗隐藏。
-    g_overlayPanelsDraw=g_guiVisible &&
-      (g_clickThrough || altHeld || g_inputDragging || g_inputWantsText.load() || !poser_agreement::Allowed());
-    bool shouldShow = !IsIconic(g_gameHwnd) && g_overlayPanelsDraw;
-    if ((int)shouldShow != showLogged) {
-      showLogged = (int)shouldShow;
-      Log("[GUI] overlay %s (panel=%d alt=%d)", shouldShow ? "shown" : "hidden",
-          (int)g_guiVisible, (int)altHeld);
+    const bool gameIconic = IsIconic(g_gameHwnd) != FALSE;
+
+    // 1) 独立控制面板窗口（副屏可自由拖动，免按 Alt 直接点击）
+    const bool panelShouldShow = g_guiVisible && !gameIconic;
+    if ((int)panelShouldShow != panelLogged) {
+      panelLogged = (int)panelShouldShow;
+      Log("[GUI] detached panel %s", panelShouldShow ? "shown" : "hidden");
     }
-    // 真穿透逐位置决定放在 DrawPoserGui 之后（见下方）—— 用本帧的 hover 状态，
-    // 否则会慢一帧：环已经变色了，但这一下点击还是被当成点游戏（"点它没反应"）。
-    if (shouldShow) {
-      if (!s_panelShown) {
+    if (panelShouldShow) {
+      if (!g_panelShown) {
+        if (IsIconic(g_panelHwnd)) ShowWindow(g_panelHwnd, SW_RESTORE);
+        SetWindowPos(g_panelHwnd, g_panelTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (g_panelInitialMaximized) {
+          g_panelInitialMaximized = false;
+          ShowWindow(g_panelHwnd, SW_SHOWMAXIMIZED);
+        } else {
+          ShowWindow(g_panelHwnd, SW_SHOWNOACTIVATE);
+        }
+        g_panelShown = true;
+        g_panelForcePresent = true;
+      }
+    } else if (g_panelShown) {
+      SavePanelWindowState();
+      ShowWindow(g_panelHwnd, SW_HIDE);
+      g_panelShown = false;
+      g_inputWantsText.store(false);
+      if (GetForegroundWindow() == g_panelHwnd && IsWindow(g_gameHwnd))
+        SetForegroundWindow(g_gameHwnd);
+    }
+
+    // 2) 游戏主屏 3D 骨架/旋转环穿透覆盖层（仅在需要显示 3D 骨架时开启，MMD 播放或关骨骼时完全隐藏省性能）
+    bool altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    const bool overlayWanted = NeedsPoserOverlay();
+    g_overlayPanelsDraw = g_guiVisible && overlayWanted &&
+                          (g_clickThrough || altHeld || g_inputDragging);
+    const bool overlayShouldShow = !gameIconic && g_overlayPanelsDraw;
+    if ((int)overlayShouldShow != overlayLogged) {
+      overlayLogged = (int)overlayShouldShow;
+      Log("[GUI] 3D rig overlay %s (panel=%d want=%d alt=%d)",
+          overlayShouldShow ? "shown" : "hidden",
+          (int)g_guiVisible, (int)overlayWanted, (int)altHeld);
+    }
+    if (overlayShouldShow) {
+      if (!s_overlayShown) {
         SetWindowPos(g_guiHwnd, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         ShowWindow(g_guiHwnd, SW_SHOWNOACTIVATE);
-        s_panelShown = true;
-        g_layerForcePresent = true; // 刚显示：下一帧必须上传一次
+        s_overlayShown = true;
+        g_layerForcePresent = true;
       }
-      // Only an active text editor temporarily takes keyboard focus. Releasing
-      // Alt while typing must not hide the editor or return focus to the game.
-      // 跟随游戏窗口位置/尺寸（游戏全屏/切窗口后覆盖层仍贴合）
       RECT gr, ow;
       if (!GameClientRectOnScreen(gr)) GetWindowRect(g_gameHwnd, &gr);
       GetWindowRect(g_guiHwnd, &ow);
@@ -1312,116 +1822,79 @@ static DWORD GuiThreadBody(LPVOID) {
                      (std::max)(1L, gr.bottom - gr.top),
                      SWP_NOACTIVATE);
       }
-    } else if (s_panelShown) {
+    } else if (s_overlayShown) {
       SetWindowPos(g_guiHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
       ShowWindow(g_guiHwnd, SW_HIDE);
-      s_panelShown = false;
-      // 隐藏时若还停在"输入框抢焦点"状态：恢复 NOACTIVATE 并把焦点还给游戏
-      if (g_inputWantsText) {
-        g_inputWantsText = false;
-        LONG ex = GetWindowLongW(g_guiHwnd, GWL_EXSTYLE);
-        SetWindowLongW(g_guiHwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
-        if (GetForegroundWindow() == g_guiHwnd && IsWindow(g_gameHwnd))
-          SetForegroundWindow(g_gameHwnd);
-        Log("[INPUT] overlay hidden -> keyboard back to game");
-      }
+      s_overlayShown = false;
+      g_inputHoverGizmo = false;
+      g_inputDragging = false;
+      g_inputMouseHeld = false;
+      g_inputTakeMouse = false;
     }
-    recording_display::Tick(g_gameHwnd,g_guiHwnd);
-    if (!s_panelShown) {
-      // 隐藏覆盖层时仍跑游戏逻辑（冻结维持/IK写回/控制文件）
+
+    recording_display::Tick(g_gameHwnd, g_guiHwnd, g_panelHwnd);
+    if (!g_panelShown && !s_overlayShown) {
       Sleep(1);
       continue;
     }
 
-    if(tickNow<nextDrawTick) { Sleep(1); continue; }
-    nextDrawTick=tickNow + (g_layeredOverlay && g_overlayFps>0 ? (ULONGLONG)(std::max)(1,1000/g_overlayFps) : 16);
+    if (tickNow < nextDrawTick) { Sleep(1); continue; }
+    nextDrawTick = tickNow + (g_layeredOverlay && g_overlayFps > 0 ? (ULONGLONG)(std::max)(1, 1000 / g_overlayFps) : 16);
 
-    // 覆盖层是 NOACTIVATE，ImGui 的 Win32 后端只在"窗口获得焦点"时才轮询
-    // GetCursorPos；而我们把非面板区域的鼠标消息让给了游戏，WM_MOUSEMOVE 不会
-    // 再进覆盖层。必须自己每帧喂指针位置，否则 io.MousePos 会停在最后一次收到
-    // 的消息上，hover/命中判定全错（表现为"点击丢失"）。
-    {
+    // 渲染独立面板窗口（副屏）
+    if (g_panelShown) {
+      RenderPanelFrame(false);
+    }
+
+    // 渲染主屏 3D 骨架/旋转环穿透覆盖层
+    if (s_overlayShown && g_overlayCtx) {
+      ImGui::SetCurrentContext(g_overlayCtx);
+      ImGuiIO &oio = ImGui::GetIO();
       POINT mp;
       if (::GetCursorPos(&mp) && ::ScreenToClient(g_guiHwnd, &mp))
-        ImGui::GetIO().AddMousePosEvent((float)mp.x, (float)mp.y);
-      // Modifier key-down may have gone to the game before we had focus.
-      io.AddKeyEvent(ImGuiMod_Ctrl, (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
-      io.AddKeyEvent(ImGuiMod_Shift, (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
-      io.AddKeyEvent(ImGuiMod_Alt, altHeld);
-    }
-    if (g_layeredOverlay) {
-      LayeredSyncSize();
-      // A pending copy owns its source frame/rectangle. Keep servicing messages
-      // and hotkeys, but do not queue more GPU work until it can be read.
-      if (!PollLayeredFrame()) continue;
-    }
-    TraceGuiStage(0, "begin ImGui frame");
-    ImGui_ImplDX11_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    if (poser_ui::BeginFrame()) {
-      g_layerForcePresent = true;
-      Log("[GUI] panel scale=%.3f auto=%d multiplier=%.3f display=%.0fx%.0f",
-          poser_ui::display.applied, int(poser_ui::display.automatic), poser_ui::display.multiplier,
-          io.DisplaySize.x, io.DisplaySize.y);
-    }
-    ImGui::NewFrame();
+        oio.AddMousePosEvent((float)mp.x, (float)mp.y);
+      oio.AddKeyEvent(ImGuiMod_Ctrl, (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+      oio.AddKeyEvent(ImGuiMod_Shift, (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+      oio.AddKeyEvent(ImGuiMod_Alt, altHeld);
 
-    __try { DrawPoserGui(); } __except (1) {
-      Log("[GUI] DrawPoserGui exception code=0x%X", GetExceptionCode());
-    }
+      bool overlayReady = true;
+      if (g_layeredOverlay) {
+        LayeredSyncSize();
+        if (!PollLayeredFrame()) overlayReady = false;
+      }
+      if (overlayReady) {
+        TraceGuiStage(0, "begin ImGui frame");
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
 
-    // ---- 输入路由 + 文字输入焦点 ----
-    {
-      ImGuiIO &io = ImGui::GetIO();
-      const bool wantText = poser_ui::TextInputActive();
-      g_inputTakeMouse = io.WantCaptureMouse; // 指针落在 ImGui 窗口内容上
-      // 真穿透逐位置决定：默认穿透（鼠标全归游戏），只有当光标自由、且指针确实落在
-      // 面板/关节/旋转环上（或正在拖拽）时才关掉穿透，把这次交互留给覆盖层。
-      // 放在这里（DrawPoserGui 之后）是关键：用的是**本帧**的 hover 状态，
-      // 快一帧都不行 —— 否则快速移到旋转环上立刻点击，那一下会被判成点游戏。
-      if(!g_overlayPanelsDraw)SetOverlayClickThrough(true);
-      else if (g_clickThrough) {
-        bool overInteractive = g_inputTakeMouse || g_inputHoverGizmo ||
-                               g_inputDragging || g_inputMouseHeld;
-        SetOverlayClickThrough(!((g_cursorFreeNow || wantText) && overInteractive));
-      } else SetOverlayClickThrough(false);
-      if (wantText != g_inputWantsText) {
-        g_inputWantsText = wantText;
-        LONG ex = GetWindowLongW(g_guiHwnd, GWL_EXSTYLE);
-        if (wantText) {
-          // 输入框聚焦：临时允许激活并抢焦点，让 WM_CHAR/WM_KEYDOWN 进 ImGui
-          SetWindowLongW(g_guiHwnd, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
-          SetForegroundWindow(g_guiHwnd);
-          SetFocus(g_guiHwnd);
-          Log("[INPUT] text field focused -> keyboard to overlay");
-        } else {
-          SetWindowLongW(g_guiHwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
-          if (GetForegroundWindow() == g_guiHwnd && IsWindow(g_gameHwnd))
-            SetForegroundWindow(g_gameHwnd);
-          Log("[INPUT] text field blurred -> keyboard back to game");
+        DrawPoserOverlayGuarded();
+
+        g_inputTakeMouse = oio.WantCaptureMouse;
+        if (!g_overlayPanelsDraw) SetOverlayClickThrough(true);
+        else if (g_clickThrough) {
+          bool overInteractive = g_inputTakeMouse || g_inputHoverGizmo ||
+                                 g_inputDragging || g_inputMouseHeld;
+          SetOverlayClickThrough(!(g_cursorFreeNow && overInteractive));
+        } else SetOverlayClickThrough(false);
+
+        ImGui::Render();
+        if (g_pMainRenderTargetView) {
+          TraceGuiStage(1, "set and clear render target");
+          const float clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pMainRenderTargetView, nullptr);
+          g_pd3dDeviceContext->ClearRenderTargetView(g_pMainRenderTargetView, clear_color);
+          TraceGuiStage(2, "render ImGui draw data");
+          ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+          TraceGuiStage(3, "ImGui draw complete");
+          if (g_layeredOverlay) {
+            PresentLayered();
+          } else if (g_pSwapChain) {
+            g_pSwapChain->Present(0, 0);
+          }
         }
       }
-    }
-
-    ImGui::Render();
-    if (!g_pMainRenderTargetView) {
-      continue;
-    }
-    TraceGuiStage(1, "set and clear render target");
-    const float clear_color[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pMainRenderTargetView,
-                                             nullptr);
-    g_pd3dDeviceContext->ClearRenderTargetView(g_pMainRenderTargetView,
-                                                clear_color);
-    TraceGuiStage(2, "render ImGui draw data");
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    TraceGuiStage(3, "ImGui draw complete");
-    if (g_layeredOverlay) {
-      PresentLayered();
-      // Pose updates run on the game callback / independent fallback.
-    } else if (g_pSwapChain) {
-      g_pSwapChain->Present(0, 0);
     }
   }
 
@@ -1429,17 +1902,13 @@ static DWORD GuiThreadBody(LPVOID) {
   InterlockedExchange(&g_hotkeyPollRun, 0);
   recording_display::Shutdown();
   StopGameFrameDriver();
-  if (g_guiShutdownFn) {
-    __try {
-      g_guiShutdownFn(); // 解冻 + 恢复物理/表情，避免禁用插件后布料一直僵着
-    } __except (1) {
-      Log("[GUI] shutdown hook exception");
-    }
-  }
-  ImGui_ImplDX11_Shutdown();
-  ImGui_ImplWin32_Shutdown();
-  ImGui::DestroyContext();
+  RunGuiShutdownHookGuarded();
+  SavePanelWindowState();
+  ShutdownImGuiContext(g_panelCtx);
+  ShutdownImGuiContext(g_overlayCtx);
+  ReleasePanelResources();
   CleanupDeviceD3D();
+  DestroyPanelWindow();
   DestroyOverlayWindow();
   MarkGuiThreadStopped();
   return 0;
@@ -1457,13 +1926,19 @@ static DWORD WINAPI GuiThread(LPVOID arg) {
     recording_display::Shutdown();
     StopGameFrameDriver();
     if (g_guiShutdownFn) g_guiShutdownFn();
-    if (ImGui::GetCurrentContext()) {
-      ImGuiIO &io = ImGui::GetIO();
-      if (io.BackendRendererUserData) ImGui_ImplDX11_Shutdown();
-      if (io.BackendPlatformUserData) ImGui_ImplWin32_Shutdown();
-      ImGui::DestroyContext();
+    for (ImGuiContext **slot : {&g_panelCtx, &g_overlayCtx}) {
+      if (*slot) {
+        ImGui::SetCurrentContext(*slot);
+        ImGuiIO &io = ImGui::GetIO();
+        if (io.BackendRendererUserData) ImGui_ImplDX11_Shutdown();
+        if (io.BackendPlatformUserData) ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext(*slot);
+        *slot = nullptr;
+      }
     }
+    ReleasePanelResources();
     CleanupDeviceD3D();
+    DestroyPanelWindow();
     DestroyOverlayWindow();
     return 0;
   }

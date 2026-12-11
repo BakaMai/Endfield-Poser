@@ -21,7 +21,12 @@ inline DisplaySettings display;
 inline float ValidMultiplier(float value) {
   return std::isfinite(value) ? (std::clamp)(value, .5f, 2.f) : 1.f;
 }
-inline float EffectiveScale(float height, bool automatic, float multiplier) {
+inline float EffectiveScale(float height, bool automatic, float multiplier, float dpiScale = 0.f) {
+  // Detached window uses monitor DPI so resizing height does not shrink UI text.
+  if (dpiScale > 0.f && std::isfinite(dpiScale)) {
+    const float base = automatic ? (std::clamp)(dpiScale, .75f, 3.f) : 1.f;
+    return (std::clamp)(base * ValidMultiplier(multiplier), .5f, 4.f);
+  }
   // Keep smaller displays compact; above 1080p grow more gently (4K = 1.5x).
   const float resolution = std::isfinite(height) && height > 0 ? height / 1080.f : 1.f;
   const float base = automatic ? (resolution <= 1.f ? resolution : 1.f + (resolution - 1.f) * .5f) : 1.f;
@@ -70,11 +75,11 @@ inline void Initialize() {
 
 // Run after the platform backend supplies DisplaySize, before NewFrame(). Fonts
 // use the bundled renderer's dynamic atlas; no texture/device recreation loop.
-inline bool BeginFrame() {
+inline bool BeginFrame(float dpiScale = 0.f) {
   auto &g = *ImGui::GetCurrentContext();
   const ImVec2 viewport = g.IO.DisplaySize;
   if (viewport.x <= 0 || viewport.y <= 0) return false;
-  const float scale = EffectiveScale(viewport.y, display.automatic, display.multiplier);
+  const float scale = EffectiveScale(viewport.y, display.automatic, display.multiplier, dpiScale);
   const bool resized = viewport.x != display.viewport.x || viewport.y != display.viewport.y;
   if (!resized && std::fabs(scale - display.applied) < .0001f) return false;
   // Do not move a slider underneath a held mouse or an active text edit.
@@ -143,11 +148,11 @@ inline void NextPanel(const char *name, ImVec2 defaultPos, ImVec2 initialSize,
 
 inline void DrawDisplaySettings() {
   if (!ImGui::CollapsingHeader(u8"界面缩放")) return;
-  bool changed = ImGui::Checkbox(u8"随分辨率自动缩放（1080p 基准）", &display.automatic);
+  bool changed = ImGui::Checkbox(u8"随显示器 DPI 自动缩放", &display.automatic);
   ImGui::SetNextItemWidth(-1);
   changed |= ImGui::SliderFloat(u8"##ui-scale", &display.multiplier, .5f, 2.f, u8"手动倍率 %.2f×", ImGuiSliderFlags_AlwaysClamp);
-  ImGui::TextWrapped(u8"1080p 为 1 倍，4K 为 1.5 倍，再乘手动倍率。双击可输入，结束调整后立即生效。");
-  ImGui::Text(u8"当前 %.2f× · 画面 %.0f × %.0f", display.applied, display.viewport.x, display.viewport.y);
+  ImGui::TextWrapped(u8"独立窗口模式下按所在屏幕 DPI 自动缩放，拖动窗口大小不会缩小字号。双击可输入。");
+  ImGui::Text(u8"当前 %.2f× · 窗口 %.0f × %.0f", display.applied, display.viewport.x, display.viewport.y);
   if (ImGui::Button(u8"恢复默认缩放")) {display.automatic = true; display.multiplier = 1; changed = true;}
   if (changed) ImGui::MarkIniSettingsDirty();
 }

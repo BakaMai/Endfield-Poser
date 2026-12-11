@@ -1,0 +1,28 @@
+name: Build Custom Poser DLL
+
+on:
+  push:
+    branches:
+      - 'feat/**'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build with MSVC
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_msvc.ps1
+
+      - name: Upload Poser DLL Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: poser-custom-dll
+          path: |
+            plugin/poser.dll
+            plugin/poser.map
+          retention-days: 7

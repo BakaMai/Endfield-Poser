@@ -708,7 +708,7 @@ static void MmdSquadLoad(int slot,bool append=false,std::filesystem::path path={
   auto &s=g_squad;
   if(s.active||s.pending.active||s.loading||g_mmd.session.active||g_mmd.preview||g_mmd.loading||
      s_mmdClosing.load()||RuntimeClosing()||poser_close::Closing()||slot<0||slot>=4)return;
-  s.loading=true;s.hotkeys=true;HWND owner=g_gameHwnd;
+  s.loading=true;s.hotkeys=true;HWND owner=PoserDialogOwner();
   try {s.loader=std::async(std::launch::async,[slot,append,path,owner] {
     MmdLoadResult result;result.kind=slot+(append?4:0);
     try {

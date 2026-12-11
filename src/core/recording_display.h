@@ -50,12 +50,12 @@ inline void Fail() {
   failed=true;ready=false;
   if(window){DestroyWindow(window);window=nullptr;}
 }
-inline void Tick(HWND game,HWND panels) {
+inline void Tick(HWND game,HWND panels,HWND detachedPanel=nullptr) {
   if(!requested.load()) {if(window||windowModule)Shutdown();return;}
   if(failed.load())return;
   const auto now=GetTickCount64();if(now<nextTick)return;nextTick=now+16;
   if(!IsWindow(game)){Fail();return;}
-  const auto fg=GetForegroundWindow();const bool show=fg&&!IsIconic(game)&&(fg==game||fg==panels);
+  const auto fg=GetForegroundWindow();const bool show=fg&&!IsIconic(game)&&(fg==game||fg==panels||(detachedPanel&&fg==detachedPanel));
   if(!show){if(window)ShowWindow(window,SW_HIDE);return;}
   RECT rect{};POINT origin{};
   if(!GetClientRect(game,&rect)||!ClientToScreen(game,&origin)||rect.right<=0||rect.bottom<=0) {Fail();return;}

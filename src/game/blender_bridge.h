@@ -372,7 +372,7 @@ static void Service() {
 }
 static void OpenEditedMotion(bool camera=false) {
   if(loading||closing.load()||RuntimeClosing()||poser_close::Closing())return;
-  loading=true;HWND owner=g_gameHwnd;
+  loading=true;HWND owner=PoserDialogOwner();
   loader=std::async(std::launch::async,[owner,camera]() -> std::shared_ptr<blender_bridge::Clip> {
     wchar_t path[32768]={};OPENFILENAMEW dialog{};dialog.lStructSize=sizeof(dialog);dialog.hwndOwner=owner;
     dialog.lpstrFilter=camera?L"Blender 镜头 (*.epcamera)\0*.epcamera\0":L"Blender 骨架动作 (*.epmotion)\0*.epmotion\0";dialog.lpstrFile=path;dialog.nMaxFile=32768;

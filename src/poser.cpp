@@ -379,8 +379,8 @@ static void RefreshCharacterBones() {
   Log("[POSER] Manual bone refresh: human=%d", s_humanBoneCount);
 }
 
-// ---- 主面板：控制（冻结）+ 姿态编辑（Task 3.1）----
-static void DrawPoserGuiBody() {
+// ---- 3D 主屏穿透层：只绘制骨架线/关节点/旋转环，绝不画菜单面板 ----
+static void DrawPoserOverlayBody() {
   ImGuizmo::BeginFrame(); // ImGuizmo 每帧初始化（draw list / 内部窗口），否则轮盘不绘制
   __try {
     if(!first_person::active.load())DrawSkeletonOverlay();
@@ -398,6 +398,36 @@ static void DrawPoserGuiBody() {
   } __except (1) {
     Log("[POSER] IK controllers exception code=0x%X", GetExceptionCode());
   }
+  // 旋转盘：全屏无交互窗口内绘制，避免被小窗口裁剪
+  {
+    ImGuiIO &io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::SetNextWindowBgAlpha(0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    if (ImGui::Begin(u8"##rig_gizmo_layer", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoInputs)) {
+      __try {
+        if (!first_person::active.load() && !MmdOwnsPose()) DrawBoneRotationGizmo();
+      } __except (1) {
+        Log("[POSER] DrawBoneRotationGizmo exception code=0x%X",
+            GetExceptionCode());
+      }
+      __try {
+        if (!first_person::active.load() && !MmdOwnsPose()) DrawIkGizmo();
+      } __except (1) {
+        Log("[POSER] DrawIkGizmo exception code=0x%X", GetExceptionCode());
+      }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+  }
+}
+
+// ---- 独立可拖动控制面板窗口：全部 UI 面板都在此处绘制，可自由拖到副屏且免按 Alt 点击 ----
+static void DrawPoserPanelsBody() {
   poser_ui::NextPanel("Endfield Poser", {10, 10}, {}, {340, 100}, g_resetPanelLayoutFrames > 0);
   if (ImGui::Begin("Endfield Poser", nullptr,
                    ImGuiWindowFlags_NoCollapse |
@@ -452,7 +482,15 @@ static void DrawPoserGuiBody() {
       g_pinPanels = false;
       g_resetPanelLayoutFrames = 2;
     }
-    ImGui::TextDisabled(u8"按住 Alt 操作面板；拖动标题栏调整布局");
+    bool top = g_panelTopmost;
+    if (ImGui::Checkbox(u8"面板窗口置顶", &top))
+      SetPanelTopmost(top);
+    if (ImGui::IsItemHovered())
+      ImGui::SetTooltip(u8"单屏建议开启；拖到副屏后可取消置顶，方便切换其他窗口。");
+    ImGui::SameLine();
+    if (ImGui::SmallButton(u8"复位外窗位置"))
+      g_panelResetPosRequested = true;
+    ImGui::TextDisabled(u8"独立窗口可拖到副屏免 Alt 点击；主屏 3D 骨骼按 Alt 拾取");
     poser_ui::DrawDisplaySettings();
     int frameLimit=poser_frame_limit::requested.load();
     int frameMode=frameLimit==30?1:frameLimit==60?2:0;
@@ -569,36 +607,26 @@ static void DrawPoserGuiBody() {
     if(ImGui::CollapsingHeader(u8"诊断信息")) {
       ImGui::Text("Animator=%p  Bones=%d",g_charAnimator,s_humanBoneCount);
       ImGui::TextWrapped("Overlay: %s",g_overlayStatus);
+      ImGui::Separator();
+      bool pauseBrain = mmd_camera::pauseCinemachineBrain.load();
+      if (ImGui::Checkbox(u8"镜头接管时停用 CinemachineBrain（旧行为）", &pauseBrain))
+        mmd_camera::pauseCinemachineBrain.store(pauseBrain);
+      if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(u8"默认关闭：终末地手动驱动 CinemachineBrain，反复启停其 enabled 会触发多余的 OnDisable/OnEnable 生命周期。");
+      if (ImGui::SmallButton(u8"记录视角诊断快照"))
+        camera_diag::RequestSnapshot();
+      ImGui::SameLine();
+      if (ImGui::SmallButton(u8"清零峰值"))
+        camera_diag::ResetPeaks();
+      ImGui::SameLine();
+      if (ImGui::SmallButton(u8"尝试复位游戏视角"))
+        camera_diag::RequestReset();
+      char diagBuf[512] = {};
+      camera_diag::CopyLastSummary(diagBuf, sizeof(diagBuf));
+      ImGui::TextWrapped(u8"视角诊断: %s", diagBuf);
     }
   }
   ImGui::End();
-
-  // 旋转盘：全屏无交互窗口内绘制，避免被小窗口裁剪
-  {
-    ImGuiIO &io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(0, 0));
-    ImGui::SetNextWindowSize(io.DisplaySize);
-    ImGui::SetNextWindowBgAlpha(0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    if (ImGui::Begin(u8"##rig_gizmo_layer", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                         ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoInputs)) {
-      __try {
-        if (!first_person::active.load() && !MmdOwnsPose()) DrawBoneRotationGizmo();
-      } __except (1) {
-        Log("[POSER] DrawBoneRotationGizmo exception code=0x%X",
-            GetExceptionCode());
-      }
-      __try {
-        if (!first_person::active.load() && !MmdOwnsPose()) DrawIkGizmo();
-      } __except (1) {
-        Log("[POSER] DrawIkGizmo exception code=0x%X", GetExceptionCode());
-      }
-    }
-    ImGui::End();
-    ImGui::PopStyleVar();
-  }
 
   // 姿态预设库（独立窗口）
   poser_ui::NextPanel(u8"姿态库", {380, 500}, {}, {340, 120}, g_resetPanelLayoutFrames > 0);
@@ -633,32 +661,55 @@ static void DrawPoserGuiBody() {
 }
 
 void GameFrameTick() { std::lock_guard<std::recursive_mutex> lock(g_poseMutex); GameFrameTickBody(); }
-void DrawPoserGui() {
-  if(!g_overlayPanelsDraw) {
-    g_inputHoverGizmo=false;g_inputDragging=false;TakeLeftClick();
+
+bool NeedsPoserOverlay() {
+  if (poser_close::Closing() || !poser_agreement::Allowed() || poser_recording::busy)
+    return false;
+  if (first_person::active.load() || MmdOwnsPose())
+    return false;
+  return g_showBones;
+}
+
+void DrawPoserOverlay() {
+  if (!g_overlayPanelsDraw) {
+    g_inputHoverGizmo = false;
+    g_inputDragging = false;
+    TakeLeftClick();
     return;
   }
   std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
-  if(poser_close::Closing()) {
-    ImGui::Begin("Endfield Poser",nullptr,ImGuiWindowFlags_AlwaysAutoResize);
+  if (poser_close::Closing() || !poser_agreement::Allowed() || poser_recording::busy) {
+    g_inputHoverGizmo = false;
+    g_inputDragging = false;
+    TakeLeftClick();
+    return;
+  }
+  RuntimeThreadScope runtime;
+  if (!runtime.ready) return;
+  UpdateOverlayCursor();
+  DrawPoserOverlayBody();
+}
+
+void DrawPoserPanels() {
+  std::lock_guard<std::recursive_mutex> lock(g_poseMutex);
+  if (poser_close::Closing()) {
+    ImGui::Begin("Endfield Poser", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::TextUnformatted(u8"正在关闭 Poser…");
     ImGui::TextWrapped(u8"正在恢复角色、镜头和衣物，请保持游戏运行。完成后面板自动关闭，重启游戏后重新加载。");
-    ImGui::End();return;
+    ImGui::End();
+    return;
   }
   SMCClearBindingPreview(); // A held preview button renews it during this draw.
   RuntimeThreadScope runtime;
   if (!runtime.ready) return;
-  UpdateOverlayCursor();
   if (DrawUserAgreement()) {
-    g_inputHoverGizmo = false;
-    TakeLeftClick();
     return;
   }
-  if(poser_recording::busy) {
-    g_inputHoverGizmo=false;g_inputDragging=false;TakeLeftClick();
-    DrawMmdRecordingProgress();return;
+  if (poser_recording::busy) {
+    DrawMmdRecordingProgress();
+    return;
   }
-  DrawPoserGuiBody();
+  DrawPoserPanelsBody();
 }
 
 // 外部控制（PostMessage WM_APP+90 触发，绕过反作弊输入拦截）：
@@ -1049,7 +1100,7 @@ static void FinalizeGameQuit() {
 
 static DWORD WINAPI InitThread(LPVOID) {
   OpenLog(PoserFilePath(L"poser_log.txt").c_str());
-  Log("[POSER] === Endfield Poser v%s attached (build %s %s) ===",
+  Log("[POSER] === Endfield Poser v%s attached (build %s %s, detached-panel+cam-diag) ===",
       POSER_VERSION, __DATE__, __TIME__);
   LogRuntimeModulePath("attached-host", nullptr);
   Log("[BUILD] %s", POSER_BUILD_FEATURES);

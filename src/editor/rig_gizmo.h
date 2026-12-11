@@ -428,6 +428,11 @@ static void HandleRigClick() {
   // 靠事件根本收不到 —— 只有轮询才判断得到。
   // 排除三种"不该取消"的情况：面板上的点击、旋转盘/关节上的点击、拖拽。
   if (TakeLeftClick()) {
+    POINT clickPt = {};
+    if ((GetCursorPos(&clickPt) && IsPointOverPanelWindow(clickPt)) ||
+        (g_panelHwnd && GetForegroundWindow() == g_panelHwnd)) {
+      return;
+    }
     bool overPanel = ImGui::GetIO().WantCaptureMouse || g_inputTakeMouse;
     bool overGizmoOrJoint = g_inputHoverGizmo || g_inputDragging ||
                             (g_selectedTransform &&

@@ -940,7 +940,7 @@ static void MmdBeginLoad(int kind, std::filesystem::path path = {}, int motionTa
   if (kind == 8 && motionTarget && !m.squadMotion[motionTarget - 1].independent) {
     m.status = u8"请先开启该队员的独立动作校准，再保存"; return;
   }
-  HWND owner = g_gameHwnd;
+  HWND owner = PoserDialogOwner();
   nlohmann::json saved;
   if (kind == 8) {
     const auto settings = MmdMotionSettings(motionTarget);

@@ -4,6 +4,7 @@
 #include "core/game_hooks.h"
 #include "math/mmd_camera.h"
 #include "game/first_person.h"
+#include "game/camera_diag.h"
 #include <string>
 #include <memory>
 
@@ -52,6 +53,11 @@ static std::atomic<uint64_t> applied{0},callbacks{0},lastSequence{0},repeatedFra
 static std::atomic<double> lastCallback{-1e30},sourceFrame{0};
 static double (*sampleClock)() = nullptr;
 static std::atomic<bool> restorePending{false},driverPaused{false};
+// Endfield calls CinemachineBrain::ManualUpdate directly from CameraManager::LateTick
+// regardless of Behaviour.enabled. Toggling enabled=false/true does not pause Cinemachine
+// and needlessly fires OnDisable/OnEnable every playback; keep disabled by default.
+static std::atomic<bool> pauseCinemachineBrain{false};
+static void *lastManager = nullptr;
 static std::atomic<const char*> status{u8"镜头未启用"};
 static void *getMain = nullptr, *getFov = nullptr, *setFov = nullptr,
             *getOrtho = nullptr, *setOrtho = nullptr, *getSize = nullptr, *setSize = nullptr,
@@ -86,6 +92,7 @@ struct Lease {
   void *driver=nullptr;
   uint32_t driverRef=0;
   bool driverEnabled=false;
+  bool driverPausedByUs=false;
   void *focusData=nullptr;
   uint32_t focusRef=0;
   float originalFocus=0;
@@ -209,8 +216,11 @@ static bool Restore() {
     ok=Write(g_transform_set_localPosition,lease.transform,lease.position)&&ok;
     ok=Write(g_transform_set_localRotation,lease.transform,lease.rotation)&&ok;
   }
-  if(UnityObjAlive(lease.driver)) ok=Write(setDriverEnabled,lease.driver,lease.driverEnabled)&&ok;
-  if (ok) ReleaseRefs();
+  if(lease.driverPausedByUs && UnityObjAlive(lease.driver)) ok=Write(setDriverEnabled,lease.driver,lease.driverEnabled)&&ok;
+  if (ok) {
+    camera_diag::LogSnapshot("mmd-restore", lastManager, lease.camera, lease.driver, getDriverEnabled);
+    ReleaseRefs();
+  }
   else status=u8"等待恢复原相机设置";
   return ok;
 }
@@ -265,10 +275,14 @@ static bool Capture(void *camera,const Request &sample,int mode=0) {
   lease=saved;
   if (!saved.cameraRef || !saved.transformRef) {ReleaseRefs();return false;}
   restorePending=true;
-  if(lease.driver && !Write(setDriverEnabled,lease.driver,false)) {desiredActive=false;Restore();return false;}
-  driverPaused=lease.driver!=nullptr;
-  Log("[MMD-CAMERA] acquired camera=%p session=%llu focus=%p original_focus=%.4f physical_lens=%d",camera,
-      (unsigned long long)saved.session,saved.focusData,saved.originalFocus,saved.physicalLens);
+  if(lease.driver && pauseCinemachineBrain.load()) {
+    if(!Write(setDriverEnabled,lease.driver,false)) {desiredActive=false;Restore();return false;}
+    lease.driverPausedByUs=true;
+  }
+  driverPaused=lease.driverPausedByUs;
+  Log("[MMD-CAMERA] acquired camera=%p session=%llu focus=%p original_focus=%.4f physical_lens=%d brain_paused=%d",camera,
+      (unsigned long long)saved.session,saved.focusData,saved.originalFocus,saved.physicalLens,(int)lease.driverPausedByUs);
+  camera_diag::LogSnapshot("mmd-capture", lastManager, camera, lease.driver, getDriverEnabled);
   return true;
 }
 static bool Apply(void *camera,void *transform,const mmd::CameraPose &p) {
@@ -460,6 +474,7 @@ static void (*framePulse)() = nullptr;
 static bool (*needsCamera)() = nullptr;
 static void (*afterCamera)(void *) = nullptr;
 static void __fastcall Tail(void *self,float dt,void *method) {
+  lastManager=self;
   if(!RuntimeClosing())RestoreFirstHead(false);
   original(self,dt,method);
   if (RuntimeClosing()) return;
@@ -497,6 +512,7 @@ static void __fastcall Tail(void *self,float dt,void *method) {
       else {fixedEnabled=false;fixedStatus=status.load();}
     }
     // Observe the final game/MMD camera, after any playback offset is applied.
+    camera_diag::OnFrameEnd(self, camera, lease.driver, getDriverEnabled);
     std::unique_lock<std::recursive_mutex> lock(g_poseMutex,std::try_to_lock);
     if(lock.owns_lock() && afterCamera)afterCamera(camera);
   } catch (...) {desiredActive=false;fixedEnabled=false;first_person::active=false;Restore();status=u8"相机回调异常，等待恢复";}
@@ -579,6 +595,7 @@ static void Initialize() {
       g_transform_set_position&&g_transform_set_rotation&&g_transform_get_localPosition&&
       g_transform_get_localRotation&&g_transform_set_localPosition&&g_transform_set_localRotation;
   ready=api && tail && Hook(tail,"CameraManager.TailLateTick",(void*)Tail,(void**)&original);
+  camera_diag::Initialize(assemblies,count);
   status=ready?u8"镜头接口已就绪":u8"游戏相机接口不兼容，镜头接管不可用";
   Log("[MMD-CAMERA] ready=%d api=%d tail=%p main=%p physical=%d autofocus=%d",ready,api,tail,getMain,getPhysical!=nullptr,focusOffset!=0);
 }
